@@ -184,7 +184,10 @@ export function PalletStorageClient({
             <h3 className="text-2xl font-black text-blue-700 dark:text-blue-300 mt-1">
               {initialStats.storedPalletCount}
             </h3>
-            <p className="text-[11px] text-muted-foreground mt-0.5">Occupied Slots: {initialStats.occupiedSlots}</p>
+            <p className="text-[11px] text-muted-foreground mt-0.5">
+              Occupied Slots: {initialStats.occupiedSlots}
+              {(initialStats.doubleStackCount || 0) > 0 ? ` · DS: ${initialStats.doubleStackCount}` : ''}
+            </p>
           </div>
           <div className="w-10 h-10 rounded-xl bg-blue-50 dark:bg-blue-950/50 flex items-center justify-center text-blue-600 dark:text-blue-400">
             <Boxes className="w-5 h-5" />
@@ -489,7 +492,11 @@ export function PalletStorageClient({
                                       : isReserved
                                       ? 'bg-slate-50/80 text-foreground border-dashed border-slate-300 dark:bg-slate-900/40 dark:border-slate-700 shadow-2xs hover:bg-slate-100/80'
                                       : isStored
-                                      ? 'bg-[#173452] text-white border-[#173452] dark:bg-slate-100 dark:text-slate-900 dark:border-slate-100 shadow-xs hover:opacity-90'
+                                      ? `bg-[#173452] text-white border-[#173452] dark:bg-slate-100 dark:text-slate-900 dark:border-slate-100 shadow-xs hover:opacity-90 ${
+                                          slot?.is_double_stack || (slot?.max_stack_count || 0) >= 2
+                                            ? 'border-b-[3px] border-b-cyan-400'
+                                            : ''
+                                        }`
                                       : 'bg-card text-foreground border-border hover:border-primary/50 hover:bg-muted/40'
                                   }`}
                                 >
@@ -523,13 +530,20 @@ export function PalletStorageClient({
                                         예약
                                       </span>
                                     ) : isStored ? (
-                                      <span
-                                        className={`text-[10px] sm:text-[10.5px] font-black font-mono tracking-tight leading-none ${
-                                          isMatch ? 'text-slate-950' : 'text-white dark:text-slate-900'
-                                        }`}
-                                      >
-                                        {palletText}
-                                      </span>
+                                      <div className="flex items-center justify-center gap-0.5 w-full leading-none">
+                                        <span
+                                          className={`text-[10px] sm:text-[10.5px] font-black font-mono tracking-tight leading-none ${
+                                            isMatch ? 'text-slate-950' : 'text-white dark:text-slate-900'
+                                          }`}
+                                        >
+                                          {palletText}
+                                        </span>
+                                        {Boolean(slot?.is_double_stack || (slot?.max_stack_count || 0) >= 2) && (
+                                          <span className="text-[7.5px] font-black px-[3px] py-[0.5px] rounded-xs leading-none bg-cyan-300 text-slate-950 shrink-0">
+                                            ×2
+                                          </span>
+                                        )}
+                                      </div>
                                     ) : (
                                       <span className={`text-[9.5px] font-normal leading-none ${isMatch ? 'text-slate-600' : 'text-muted-foreground/30'}`}>
                                         -
@@ -602,7 +616,11 @@ export function PalletStorageClient({
                                       : isReserved
                                       ? 'bg-slate-50/80 text-foreground border-dashed border-slate-300 dark:bg-slate-900/40 dark:border-slate-700 shadow-2xs hover:bg-slate-100/80'
                                       : isStored
-                                      ? 'bg-[#173452] text-white border-[#173452] dark:bg-slate-100 dark:text-slate-900 dark:border-slate-100 shadow-xs hover:opacity-90'
+                                      ? `bg-[#173452] text-white border-[#173452] dark:bg-slate-100 dark:text-slate-900 dark:border-slate-100 shadow-xs hover:opacity-90 ${
+                                          slot?.is_double_stack || (slot?.max_stack_count || 0) >= 2
+                                            ? 'border-b-[3px] border-b-cyan-400'
+                                            : ''
+                                        }`
                                       : 'bg-card text-foreground border-border hover:border-primary/50 hover:bg-muted/40'
                                   }`}
                                 >
@@ -636,13 +654,20 @@ export function PalletStorageClient({
                                         예약
                                       </span>
                                     ) : isStored ? (
-                                      <span
-                                        className={`text-[10px] sm:text-[10.5px] font-black font-mono tracking-tight leading-none ${
-                                          isMatch ? 'text-slate-950' : 'text-white dark:text-slate-900'
-                                        }`}
-                                      >
-                                        {palletText}
-                                      </span>
+                                      <div className="flex items-center justify-center gap-0.5 w-full leading-none">
+                                        <span
+                                          className={`text-[10px] sm:text-[10.5px] font-black font-mono tracking-tight leading-none ${
+                                            isMatch ? 'text-slate-950' : 'text-white dark:text-slate-900'
+                                          }`}
+                                        >
+                                          {palletText}
+                                        </span>
+                                        {Boolean(slot?.is_double_stack || (slot?.max_stack_count || 0) >= 2) && (
+                                          <span className="text-[7.5px] font-black px-[3px] py-[0.5px] rounded-xs leading-none bg-cyan-300 text-slate-950 shrink-0">
+                                            ×2
+                                          </span>
+                                        )}
+                                      </div>
                                     ) : (
                                       <span className={`text-[9.5px] font-normal leading-none ${isMatch ? 'text-slate-600' : 'text-muted-foreground/30'}`}>
                                         -
@@ -741,7 +766,14 @@ export function PalletStorageClient({
                           {p.batch_no}
                         </span>
                       </td>
-                      <td className="py-3 px-4 font-mono font-bold text-foreground">#{p.pallet_no}</td>
+                      <td className="py-3 px-4 font-mono font-bold text-foreground">
+                        <span>#{p.pallet_no}</span>
+                        {(p.stack_count || 1) >= 2 && (
+                          <span className="ml-1.5 inline-flex items-center px-1.5 py-0.5 rounded bg-cyan-100 text-cyan-900 dark:bg-cyan-950 dark:text-cyan-200 border border-cyan-300 dark:border-cyan-800 text-[10px] font-black">
+                            DS ×2
+                          </span>
+                        )}
+                      </td>
                       <td className="py-3 px-4 font-mono font-medium">
                         {p.locations?.code ? (
                           <span className="font-mono font-bold text-xs bg-muted/60 px-2 py-0.5 rounded border text-foreground">
@@ -807,8 +839,13 @@ export function PalletStorageClient({
                 </div>
               )}
               <div className="flex justify-between py-1">
-                <span className="text-muted-foreground">Pallet Count</span>
-                <span className="font-bold">{selectedSlot.stored_pallet_count} Pallet(s)</span>
+                <span className="text-muted-foreground">Billing Pallet Count</span>
+                <span className="font-bold">
+                  {selectedSlot.physical_pallet_count ?? selectedSlot.stored_pallet_count} PLT
+                  {Boolean(selectedSlot.is_double_stack || (selectedSlot.max_stack_count || 0) >= 2)
+                    ? ' (DOUBLE STACK ×2)'
+                    : ''}
+                </span>
               </div>
             </div>
 

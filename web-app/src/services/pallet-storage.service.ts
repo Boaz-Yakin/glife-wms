@@ -7,6 +7,9 @@ export interface PalletSummarySlot {
   location_code: string;
   zone_type: string;
   stored_pallet_count: number;
+  physical_pallet_count?: number;
+  max_stack_count?: number;
+  is_double_stack?: boolean;
   slot_status: string;
   batch_list: string | null;
   pallet_list: string | null;
@@ -17,6 +20,7 @@ export interface PalletItem {
   batch_no: string;
   pallet_no: string;
   status: string;
+  stack_count?: number;
   operator_name: string;
   notes: string | null;
   created_at: string;
@@ -37,6 +41,7 @@ export interface PalletStorageStats {
   reservedSlots?: number;
   occupancyRate: number;
   storedPalletCount: number;
+  doubleStackCount?: number;
   dailyStorageRate: number;
   monthlyEstimatedBilling: number;
 }
@@ -93,28 +98,42 @@ export async function getPalletList(params?: {
     const from = (page - 1) * limit;
     const to = from + limit - 1;
 
-    let q = (supabase as any)
-      .from('pallets')
-      .select('id, batch_no, pallet_no, status, operator_name, notes, created_at, updated_at, locations(code), clients(name, code)', { count: 'exact' });
+    const buildQuery = (includeStack: boolean) => {
+      let q = (supabase as any)
+        .from('pallets')
+        .select(
+          includeStack
+            ? 'id, batch_no, pallet_no, status, stack_count, operator_name, notes, created_at, updated_at, locations(code), clients(name, code)'
+            : 'id, batch_no, pallet_no, status, operator_name, notes, created_at, updated_at, locations(code), clients(name, code)',
+          { count: 'exact' }
+        );
 
-    if (params?.status && params.status !== 'ALL') {
-      q = q.eq('status', params.status);
-    } else {
-      q = q.eq('status', 'STORED');
+      if (params?.status && params.status !== 'ALL') {
+        q = q.eq('status', params.status);
+      } else {
+        q = q.eq('status', 'STORED');
+      }
+
+      if (params?.batch) {
+        q = q.ilike('batch_no', `%${params.batch.trim()}%`);
+      }
+
+      if (params?.search) {
+        const s = params.search.trim();
+        q = q.or(`batch_no.ilike.%${s}%,pallet_no.ilike.%${s}%,operator_name.ilike.%${s}%`);
+      }
+
+      return q.order('updated_at', { ascending: false }).range(from, to);
+    };
+
+    let { data, count, error } = await buildQuery(true);
+    if (error && (error.code === '42703' || /stack_count/i.test(error.message || ''))) {
+      const retry = await buildQuery(false);
+      data = retry.data;
+      count = retry.count;
+      error = retry.error;
     }
 
-    if (params?.batch) {
-      q = q.ilike('batch_no', `%${params.batch.trim()}%`);
-    }
-
-    if (params?.search) {
-      const s = params.search.trim();
-      q = q.or(`batch_no.ilike.%${s}%,pallet_no.ilike.%${s}%,operator_name.ilike.%${s}%`);
-    }
-
-    q = q.order('updated_at', { ascending: false }).range(from, to);
-
-    const { data, count, error } = await q;
     if (error) {
       return { data: [], totalCount: 0, error: error.message };
     }
@@ -132,10 +151,15 @@ export async function getPalletStorageStats(dailyRate = 0.85): Promise<PalletSto
   const emptySlots = Math.max(0, totalSlots - occupiedSlots - reservedSlots);
   const occupancyRate = totalSlots > 0 ? parseFloat(((occupiedSlots / totalSlots) * 100).toFixed(1)) : 0;
   
-  // Total actual pallets (exclude reserved slots from billing count)
-  const storedPalletCount = slots
-    .filter((s) => s.slot_status !== '예약')
-    .reduce((acc, s) => acc + (Number(s.stored_pallet_count) || 0), 0);
+  // Total physical pallets for 3PL billing (Double Stack = 2PLT, exclude reserved slots)
+  const activeStoredSlots = slots.filter((s) => s.slot_status !== '예약');
+  const doubleStackCount = activeStoredSlots.filter(
+    (s) => Boolean(s.is_double_stack || (Number(s.max_stack_count) || 0) >= 2)
+  ).length;
+  const storedPalletCount = activeStoredSlots.reduce(
+    (acc, s) => acc + (Number(s.physical_pallet_count ?? s.stored_pallet_count) || 0),
+    0
+  );
   const monthlyEstimatedBilling = parseFloat((storedPalletCount * dailyRate * 30).toFixed(2));
 
   return {
@@ -145,6 +169,7 @@ export async function getPalletStorageStats(dailyRate = 0.85): Promise<PalletSto
     reservedSlots,
     occupancyRate,
     storedPalletCount,
+    doubleStackCount,
     dailyStorageRate: dailyRate,
     monthlyEstimatedBilling,
   };
