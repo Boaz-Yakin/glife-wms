@@ -1194,6 +1194,86 @@
 - [x] 92.7 Next.js 16 프로덕션 빌드 무결성 검증 통과 및 Vercel 프로덕션 배포 완료 (`https://glife-web-app.vercel.app`)
 - [x] 92.8 `PalletStorageClient.tsx`: Aisle, Slots, View Mode 필터 버튼 액티브 스타일을 Level과 동일한 `bg-primary text-primary-foreground`로 통일 (선택 항목 시각적 하이라이트 정상화)
 
+---
+
+## 🛡️ Phase 93: DB Control Plane Phase 0 보안·정합성 하드닝 & GLIFE-DISPATCH Shared Supabase 이관
+- [x] 93.1 [Phase 0-Pre] 5대 앱(`OrderAPP`, `G-MANAGER`, `WMS-G (CJ-Inv)`, `GLIFE-WEB-APP`, `MOBILE-APP`) Supabase 인증/anon 접근 호환성 전수 감사 완료 (`CJ-Inv` `PalletService`의 `createClient()` anon 의존성 식별 → 2단 무중단 마이그레이션 분리)
+- [x] 93.2 [설계] `docs/web-app/03_TRD.md` Section 9 업데이트 (Phase 0 보안·트리거 하드닝, `GLIFE-DISPATCH` Shared Supabase 스키마, Safe-Write 3단계 계약, Splinter 내장 보안 린터 명세)
+- [x] 93.3 [DB 즉시 적용] `supabase/migrations/20261211000000_phase0_security_definer_triggers_and_audit.sql` 작성:
+  - `is_platform_super_admin()` 권한 상승 백도어(`OR tenant_id IS NULL`) 제거 및 `status = 'ACTIVE'` 검증 추가
+  - 29개 `SECURITY DEFINER` 함수 `SET search_path` 일괄 고정 및 `PUBLIC/anon` `REVOKE`
+  - `allocate_single_order_item()` 수량 축소 시 `allocated_qty` 이중 차감 버그 수정 + `trg_orders_inventory_sync`에 `DISPATCHED`/`deleted_at`/`cancelled_categories` 연동 보강
+  - `audit_logs` 진정한 불변(Append-Only) 트리거 + `source_app` 9대 Writer 서버 주입 + `service_role` 전용 INSERT
+  - `order_item_allocations`/`system_settings` RLS 강화, `pallet_histories` 불변 트리거, `warehouse_operators` bcrypt `pin_hash` + 5회 실패 15분 잠금 검증 RPC (`verify_warehouse_operator_pin`)
+  - `integrity_findings` 테이블 및 `service_role` 전용 `admin_get_db_telemetry`, `admin_get_active_locks`, `admin_run_security_lint`, `admin_diagnose/preview/apply_repair_allocations` RPC 구축
+- [x] 93.4 [DB 즉시 적용] `supabase/migrations/20261211000100_phase0_dispatch_shared_supabase_schema.sql` 작성:
+  - `dispatch_vehicles`, `dispatch_drivers`, `dispatch_loads` (`order_id` FK 포함), `dispatch_master_reviews`, `dispatch_audit_logs` (불변), `dispatch_tlj_sync_runs` 생성 및 `TO authenticated` 테넌트 격리 RLS 적용
+  - `check_dispatch_conflicts`, `approve_dispatch_master_review` (`FOR UPDATE NOWAIT` 원자적 승인 + 감사 로그 통합) RPC 구현
+- [x] 93.5 [DB 전환 대기] `supabase/migrations_pending_cutover/20261211000200_phase0_strict_rls_anon_lockdown.sql` 스테이징:
+  - `CJ-Inv`의 `createAdminClient()` 전환 직후 적용할 `get_current_tenant_id()` Fail-Closed, 15개 Core/Store-Inv + 3개 WMS-G 테이블 `TO authenticated`, `v_warehouse_summary`/`items_with_pricing` `security_invoker = true` 전환 마이그레이션 준비
+- [x] 93.6 [web-app 하드닝]
+  - `guard.ts` / `lib/supabase/middleware.ts`: `user_metadata` 역할 fallback 제거, `requirePlatformAdminWithMfa()`(AAL2 + 15분 Step-up MFA) 신설, `/admin/db/*`·`/api/admin/db/*` 엣지 보호, `verifyInternalSecret()` `timingSafeEqual` 및 `service_role` 제거
+  - `lib/supabase/admin.ts`: `import 'server-only'` + Fail-Closed 단일 팩토리 (`ANON_KEY` 무음 폴백 제거), `developer.service.ts`·`audit-log.service.ts`·`warehouse-studio.service.ts`·`api-auth.ts`·`webhook-dispatcher.ts` 통합
+  - `developer.service.ts` & `settings/developer/actions.ts`: `getTenantWebhooks()`에서 `secret_key` 평문 반환 완전 제거 + 5개 Server Action 전체에 `requireAdmin()` 가드 적용
+  - `lib/tenant/resolver.ts`: 호스트명 정규식 화이트리스트 및 `.vercel.app` 엄격 매칭 적용
+  - `app/api/health/route.ts` 최소 Liveness 축소 + `services/db-control/health.service.ts` & `app/api/admin/db/health/route.ts` (`requirePlatformAdminWithMfa`) 분리
+  - `package.json`: `server-only` 선언 및 `db:types` 스크립트 추가
+- [x] 93.7 [DB 1차 적용 및 타입 동기화] 원격 Shared Supabase(`wms-app`)에 `20261125180000`/`20261208190000` 히스토리 정합화 후 `20261211000000`·`20261211000100` 프로덕션 푸시 완료, `web-app/src/types/supabase.ts` 54개 전체 테이블 최신화 완료
+- [x] 93.8 [WMS-G (CJ-Inv) 코드 컷오버 준비] `CJ-Inv/src/lib/supabase/server.ts`(`service_role` 우선 전환) 및 `CJ-Inv/src/services/auth.service.ts`(`verify_warehouse_operator_pin` bcrypt + 잠금 RPC 전환) 적용 완료, `WMS/web-app/src/services/operator.service.ts`에서 `pin_code` 조회 제거
+- [ ] 93.9 [최종 컷오버 대기] `CJ-Inv` Vercel 프로덕션 배포(및 `SUPABASE_SERVICE_ROLE_KEY` 확인) 직후 `supabase/migrations_pending_cutover/20261211000200_phase0_strict_rls_anon_lockdown.sql`을 `supabase/migrations/`로 이동 후 `npx supabase db push --remote --yes` 실행
+
+---
+
+## 🖥️ Phase 94: DB Control Plane Phase 1 읽기 전용 관제 UI (`/admin/db/*`)
+- [x] 94.1 [설계] `docs/web-app/03_TRD.md` Section 10 업데이트 (Phase 1 Read-Only MVP 라우트, 2중 `SUPER_ADMIN + AAL2` 접근 제어, `services/db-control/` 서비스 명세)
+- [x] 94.2 [서비스] `web-app/src/services/db-control/` Server-Only 서비스 구축 (`types.ts`, `overview.service.ts`, `telemetry.service.ts`, `security.service.ts`, `health.service.ts`)
+- [x] 94.3 [레이아웃/사이드바] `(dashboard)/layout.tsx` & `AppSidebar.tsx`에 `SUPER_ADMIN` 전용 `DB Control` 메뉴 그룹 연동, `/admin/db/layout.tsx`에서 `requirePlatformAdminWithMfa()` 강제
+- [x] 94.4 [화면]
+  - `/admin/db` (`DbOverviewClient.tsx`): Shared Supabase 상태, 6+1 동시 Writer 활동 매트릭스, 정합성/보안 린터 요약, `GLIFE-DISPATCH` 이관 상태, 최신 크로스앱 감사 스트림
+  - `/admin/db/telemetry` (`DbTelemetryClient.tsx`): 커넥션 풀, 락 경합/장기 쿼리(PII 마스킹), 상위 40개 테이블 용량·Dead Tuple·Autovacuum, 적용 마이그레이션·컷오버 대기 상태, Mobile/WMS-G 계정 잠금 모니터링
+  - `/admin/db/security` (`DbSecurityClient.tsx`): 내장 Splinter 보안 린터(`admin_run_security_lint`), `source_app` 필터링 크로스앱 감사 원장(JSON Diff 뷰어), Open API 키(90일 미사용 경고)·웹훅 실패율 관제(`secret_key` 배제)
+- [x] 94.5 [검증] `tsc --noEmit`, `validate-arch.ps1`, `next build` 통과 확인
+
+---
+
+## 🔧 Phase 95: DB Control Plane Phase 2 크로스앱 정합성 엔진 & Safe-Write 3단계 복구 (`/admin/db/integrity`)
+- [x] 95.1 [설계] `docs/web-app/03_TRD.md` Section 11 업데이트 (11종 크로스앱 정합성 룰 레지스트리, Safe-Write 3단계 계약, Step-up MFA & Kill Switch 명세)
+- [x] 95.2 [DB 배포] `supabase/migrations/20261211000300_phase2_cross_app_integrity_engine.sql` 작성 및 원격 Shared Supabase 프로덕션 적용 완료:
+  - `admin_run_integrity_scan(p_tenant_id, p_persist_findings)`: `ORDERAPP`/`G-MANAGER`/`WMS-G`/`STORE-INV`/`GLIFE-DISPATCH` 11종 룰 스캔 및 `integrity_findings` 스냅샷 기록/자동 `RESOLVED` 전환
+  - `admin_preview/apply_release_orphan_allocations`, `admin_preview/apply_release_cancelled_cat_allocations`: 순수 SELECT `snapshot_hash` 미리보기 + `FOR UPDATE NOWAIT` ABA 검증 + `audit_logs` 동시 기록 (`service_role` 전용)
+- [x] 95.3 [서비스/액션] `services/db-control/integrity.service.ts` (`import 'server-only'`) 및 `admin/db/integrity/actions.ts` (`requirePlatformAdminWithMfa({ requireRecentStepUp: true, maxStepUpAgeSeconds: 900 })` + `DB_CONTROL_WRITE_ENABLED` Kill Switch)
+- [x] 95.4 [UI] `/admin/db/integrity` (`DbIntegrityClient.tsx`), 인라인 `StepUpMfaDialog.tsx`, `DbControlNav.tsx` & `AppSidebar.tsx` 탭/메뉴 연동
+- [x] 95.5 [검증] `tsc --noEmit`, 아키텍처 규칙 검사(`any` 0건, 직접 DB 접근 0건), Next.js 16 프로덕션 빌드 통과 확인
+
+---
+
+## 🗂️ Phase 96: DB Control Plane Phase 3 테이블 거버넌스 (`/admin/db/explorer`) & `GLIFE-DISPATCH` 관제 (`/admin/db/dispatch`)
+- [x] 96.1 [설계] `docs/web-app/03_TRD.md` Section 12 업데이트 (도메인 화이트리스트 테이블 브라우저, PII/시크릿 자동 마스킹 감사 Export, `GLIFE-DISPATCH` 배차·TLJ 마스터 승인 UI)
+- [x] 96.2 [서비스] `services/db-control/explorer.service.ts` (38개 승인 테이블 화이트리스트, 시크릿 `[REDACTED]` 및 PII 부분 마스킹, 수식 인젝션 방어 Safe CSV Export + `DATA_EXPORT` 감사 기록) & `dispatch-control.service.ts` (`dispatch_*` 6개 테이블 조회 + `approve_dispatch_master_review` RPC 호출)
+- [x] 96.3 [UI/액션]
+  - `/admin/db/explorer` (`DbExplorerClient.tsx`, `explorer/actions.ts`): 도메인 필터, 페이지네이션 Read-Only 데이터 그리드, 마스킹 컬럼 배지, 감사 기록 Safe CSV Export
+  - `/admin/db/dispatch` (`DbDispatchClient.tsx`, `dispatch/actions.ts`): TLJ Read-Only 경계 배너, `dispatch_master_reviews` 승인/반려(Kill Switch + 15분 Step-up MFA), 배차 원장(`order_no` 연계), 차량·기사 마스터, 동기화/감사 이력 뷰
+  - `DbControlNav.tsx` & `AppSidebar.tsx`: 6개 통합 관제 탭/사이드바 완성
+- [x] 96.4 [검증] `tsc --noEmit`, 아키텍처 규칙 검사(`any` 0건, 직접 DB 접근 0건), Next.js 16 프로덕션 빌드 통과 확인
+
+---
+
+## 🔔 Phase 97: DB Control Plane Phase 4 정기 자동 점검 스케줄러 & 중복 억제 경보 (`/admin/db/alerts`)
+- [x] 97.1 [설계/SDK] `docs/web-app/03_TRD.md` Section 13 작성 및 `@vercel/schedules` 설치 완료
+- [x] 97.2 [DB 배포] `supabase/migrations/20261211000400_phase4_db_monitor_and_alerts.sql` 작성 및 원격 Shared Supabase 프로덕션 푸시 완료:
+  - `public.db_monitor_runs` (`execution_id UNIQUE` 멱등성 키, 지연/커넥션/락/린트/정합성/발송·억제 지표)
+  - `public.db_alert_deliveries` (`(alert_key, finding_fingerprint, sent_at)` 디바운스 복합 인덱스, `SENT`/`SUPPRESSED_DEBOUNCE`/`SKIPPED_NO_CHANNEL`/`FAILED`)
+  - 두 테이블 모두 `FORCE ROW LEVEL SECURITY`, `anon` 차단, `SUPER_ADMIN` 전용 읽기 정책 적용
+- [x] 97.3 [스케줄러/서비스]
+  - `web-app/src/services/db-control/monitor.service.ts` (`import 'server-only'`): 멱등성 선점 → 텔레메트리/락/보안린트/전 테넌트 11종 정합성 스캔 → `finding_fingerprint` 디바운스(`DB_ALERT_DEBOUNCE_MINUTES`, 기본 360분) → HTTPS Webhook 발송(Slack/Discord/JSON 호환 + 선택적 HMAC-SHA256 `X-GLIFE-Alert-Signature`) → 불변 `audit_logs` 기록
+  - `web-app/src/app/api/schedules/db-monitor/route.ts`: `@vercel/schedules` `handleSchedule` 프라이빗 타깃 핸들러
+  - `web-app/vercel.json`: `schedule/v1beta` 프라이빗 트리거 + `db-control-monitor` (`0 */6 * * *`, `America/New_York`) 선언
+  - `web-app/src/proxy.ts` & `src/lib/supabase/middleware.ts`: `api/schedules` 프라이빗 스케줄러 호출 우회 허용
+- [x] 97.4 [UI/거버넌스]
+  - `/admin/db/alerts` (`page.tsx`, `actions.ts`, `DbAlertsClient.tsx`): 스케줄·웹훅·디바운스 상태, 수동 즉시 점검 실행(`requirePlatformAdminWithMfa()`), 실행 이력(`db_monitor_runs`) 및 상태 필터형 경보 이력(`db_alert_deliveries`)
+  - `DbControlNav.tsx` (`Phase 4 · Full Control Plane` · 7개 탭) & `AppSidebar.tsx` 연동, `explorer.service.ts`에 `db_monitor_runs`·`db_alert_deliveries` 화이트리스트 추가 (총 40개 승인 테이블)
+- [x] 97.5 [검증] `tsc --noEmit`, 아키텍처 규칙 검사(`any` 0건, `console.log` 0건, 직접 DB 접근 0건), Next.js 16 프로덕션 빌드 통과 확인
+
 
 
 

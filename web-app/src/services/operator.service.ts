@@ -10,7 +10,7 @@ export class OperatorService {
       const supabase = await createClient();
       const { data, error } = await (supabase as any)
         .from('warehouse_operators')
-        .select('*')
+        .select('id, name, role, is_active, must_change_pin, created_at, updated_at')
         .order('role', { ascending: true }) // ADMIN first
         .order('name', { ascending: true });
 

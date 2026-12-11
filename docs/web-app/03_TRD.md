@@ -316,3 +316,139 @@ src/
   - 박스 겉면 바코드 스캔 시에도 해당 품목 카드 및 로케이션 적치 현황을 즉각 표시.
 - **입고 적치 ([`/inventory/put-away`](file:///c:/Users/boazn/Projects/WMS/mobile-app/src/app/inventory/put-away/page.tsx))**:
   - 박스를 뜯지 않고 외포장 바코드 스캔 시 `📦 Box Barcode Verified` 뱃지를 표시하고 박스 단위 입고를 지원.
+
+---
+
+## 9. Phase 0: Shared Supabase 보안 하드닝 · 정합성 트리거 교정 · GLIFE-DISPATCH 이관 (DB Control Plane 기반)
+<!-- 작성일: 2026-12-10 | 결정 사항: 단일 Shared Supabase 통합, GLIFE-DISPATCH 테이블 즉시 이관, 관제 UI 전 Phase 0 선행 완료 -->
+
+### 9.1 배경 및 아키텍처 결정
+`GLIFE-WEB-APP`을 `ORDERAPP`, `G-MANAGER`, `WMS-G (CJ-Inv)`, `GLIFE-DISPATCH`, `MOBILE-APP`, `STORE-INV`, `OPEN-API`가 공유하는 **단일 Shared Supabase 프로젝트**의 통합 DB 관제 허브(Control Plane)로 승격하기 전에, 최고 권한 시스템이 공격면이 되지 않도록 **Phase 0 보안·정합성 하드닝**을 최우선으로 완료합니다.
+
+### 9.2 Phase 0-Pre 호환성 감사 결과 및 2단 무중단 적용 전략
+- **안전 즉시 적용 대상 (`OrderAPP`, `G-MANAGER`, `GLIFE-WEB-APP`, `MOBILE-APP`)**: 서버 `service_role` 또는 Supabase Auth(`authenticated` JWT) 사용.
+- **전환 필요 대상 (`WMS-G / CJ-Inv`)**: `PalletService`가 `createClient()`(`anon`)로 `tenants`, `clients`, `locations`, `pallets`, `pallet_histories`, `v_warehouse_summary`, `warehouse_operators`에 접근 중.
+- **무중단 2단 마이그레이션 분리**:
+  1. **즉시 푸시 가능 (`supabase/migrations/20261211000000_*`, `20261211000100_*`)**: `is_platform_super_admin()` 백도어 제거, 29개 `SECURITY DEFINER` 함수 `search_path` 고정 및 `PUBLIC/anon` `REVOKE`, 재고 할당 트리거 버그 2종 교정, `audit_logs` 불변화 + `source_app`, `pallet_histories` 불변화, `warehouse_operators.pin_hash` + 잠금 검증 RPC, `admin_*` 텔레메트리/보안린트/정합성 RPC, `GLIFE-DISPATCH` Shared Supabase 테이블 6종 신설.
+  2. **CJ-Inv 전환 직후 푸시 (`supabase/migrations_pending_cutover/20261211000200_*`)**: `CJ-Inv` 서버 서비스를 `createAdminClient()` + `verify_warehouse_operator_pin()` RPC로 전환한 직후 적용하여 `get_current_tenant_id()` Fail-Closed 전환(`anon` → `NULL`), 15개 Core/Store-Inv + 3개 WMS-G 테이블 `TO authenticated` 강제, `v_warehouse_summary`/`items_with_pricing`의 `WITH (security_invoker = true)` 전환을 무중단 완료.
+
+### 9.3 데이터베이스 하드닝 명세 (P0-1 ~ P0-8)
+1. **역할 단일화 & `is_platform_super_admin()` 교정**:
+   - `guard.ts` 및 `lib/supabase/middleware.ts`에서 `user_metadata` role fallback 전면 제거 → `app_metadata.role` 단일 소스 사용.
+   - `is_platform_super_admin()`에서 `OR tenant_id IS NULL` 제거, `auth.jwt() -> 'app_metadata' ->> 'role'` 및 `public.users (role = 'SUPER_ADMIN' AND status = 'ACTIVE')` 확인으로 통일.
+   - `requirePlatformAdminWithMfa({ requireRecentStepUp?: boolean })` 신설: `SUPER_ADMIN` + `aal2` 필수(미등록 시 `/settings/security?enforce_mfa=1` 유도), 쓰기(Apply) 액션은 JWT `amr` (`totp` 타임스탬프) 기준 15분(900초) 이내 재인증 검증.
+2. **함수/뷰 권한 하드닝**:
+   - 29개 `SECURITY DEFINER` 함수에 `SET search_path = public, pg_temp` 일괄 고정.
+   - 쓰기/배치/할당/정산/온보딩 RPC에서 `PUBLIC`, `anon` `EXECUTE` 회수 (`service_role` 또는 `authenticated` 최소 권한 부여).
+3. **재고 할당 트리거 근본 버그 교정**:
+   - `allocate_single_order_item()` CASE 2(수량 축소)에서 `DELETE FROM order_item_allocations` 직전의 중복 `UPDATE inventory` 제거(`trg_allocations_cleanup` 단일 차감 보장).
+   - `trg_orders_inventory_sync`를 `UPDATE OF status, deleted_at, cancelled_categories`로 확장하여 `DISPATCHED` 출고, 소프트 삭제(`deleted_at`) 할당 해제/복원, `cancelled_categories` 부분 취소 품목의 할당 해제/복원 자동 처리.
+4. **불변 감사 로그(`audit_logs`) & `source_app`**:
+   - `source_app VARCHAR(30)` (`ORDERAPP`, `G-MANAGER`, `WMS-G`, `GLIFE-WEB-APP`, `MOBILE-APP`, `STORE-INV`, `OPEN-API`, `GLIFE-DISPATCH`, `SYSTEM`) 추가, `tenant_id` Nullable 허용(플랫폼 이벤트), `BEFORE UPDATE OR DELETE` 차단 트리거 적용, `INSERT`는 `service_role` 전용.
+5. **Safe-Write 3단계 계약 & Splinter 내장 보안 린터**:
+   - Management API PAT(`sbp_...`)을 웹 앱에 주입하지 않고, PostgreSQL 시스템 카탈로그 기반 읽기 전용 `admin_run_security_lint()`, `admin_get_db_telemetry()`, `admin_get_active_locks()` RPC(`service_role` 전용)로 관제.
+   - 정합성 복구 RPC는 `admin_diagnose_*` → `admin_preview_*`(순수 `SELECT` + `snapshot_hash`) → `admin_apply_*`(`p_tenant_id`, `p_target_ids`, `p_snapshot_hash`, `p_reason`, `FOR UPDATE NOWAIT`, 동일 트랜잭션 `audit_logs` 기록) 3단계 계약 준수.
+6. **`web-app` 코드 하드닝**:
+   - `server-only` 패키지 도입 및 `src/lib/supabase/admin.ts` 단일 Fail-Closed 팩토리(`SUPABASE_SERVICE_ROLE_KEY` 미설정 시 `ANON_KEY` 폴백 금지, 즉시 예외 발생).
+   - `developer.service.ts#getTenantWebhooks()`에서 `secret_key` 평문 반환 제거(`secret_preview` 마스킹만 노출, 원문은 등록 시 1회 반환) + `developer/actions.ts` 전 Server Action에 `requireAdmin()` 가드 적용.
+   - `guard.ts#verifyInternalSecret()`에서 `SUPABASE_SERVICE_ROLE_KEY` 허용 제거 및 `crypto.timingSafeEqual` 적용.
+   - `GET /api/health`는 무인증 최소 Liveness(`{ status, timestamp }`)로 축소, 상세 진단 엔드포인트는 `GET /api/admin/db/health`(`requirePlatformAdminWithMfa`)로 분리.
+   - `lib/tenant/resolver.ts` 호스트명 화이트리스트 정규식(`^[a-z0-9.-]+$`) 검증 및 `.vercel.app` 접미사 엄격 비교.
+
+### 9.4 `GLIFE-DISPATCH` Shared Supabase 이관 스키마 명세
+기존 Google Apps Script([`docs/glifedispatch/code.gs`](file:///c:/Users/boazn/Projects/WMS/docs/glifedispatch/code.gs))의 5개 시트 탭을 Shared Supabase 관계형 테이블로 이관하며, 외부 `TLJ Source` 시트는 **읽기 전용 동기화(Read-Only Sync) 불변 원칙**을 유지합니다.
+- `public.dispatch_vehicles`: 트럭 마스터 (`truck_code`, `display_name`, `source_origin`: `'INTERNAL' | 'TLJ_SYNC'`, `is_active`, `UNIQUE(tenant_id, truck_code)`)
+- `public.dispatch_drivers`: 기사 마스터 (`driver_code`, `display_name`, `source_origin`, `is_active`, `UNIQUE(tenant_id, driver_code)`)
+- `public.dispatch_loads`: 배차 원장 (`load_code` `GL-YYYYMMDD-NNN`, `dispatch_date`, `vehicle_id`, `driver_id`, `route`, `details`, `recipient_to`, `recipient_cc`, `status` ENUM, `order_id` Nullable FK → `public.orders(id)`, `gmail_thread_id`, `sent_message_id`, `last_reply_at`, `response_summary`, `conflict_overridden`, `conflict_reason`)
+- `public.dispatch_master_reviews`: `TLJ Source` 신규 차량/기사 승인 큐 (`entity_type`: `'TRUCK' | 'DRIVER'`, `candidate_name`, `normalized_name`, `status`: `'PENDING' | 'APPROVED' | 'REJECTED'`, `reviewed_by`, `reviewed_at`)
+- `public.dispatch_audit_logs`: 불변(Append-Only) 배차 감사 로그 (`BEFORE UPDATE OR DELETE` 차단 트리거)
+- `public.dispatch_tlj_sync_runs`: TLJ 읽기 전용 동기화 실행 이력 (`status`, `rows_scanned`, `new_candidates_added`, `error_message`)
+- **동시성 제어 RPC**: `check_dispatch_conflicts(p_tenant_id, p_dispatch_date, p_vehicle_id, p_driver_id, p_exclude_load_id)` 및 `approve_dispatch_master_review(...)` (`FOR UPDATE` 락으로 기존 `LockService` 대체).
+
+---
+
+## 10. Phase 1: 읽기 전용 DB Control Plane 관제 UI (`/admin/db/*`)
+<!-- 작성일: 2026-12-10 | 원칙: Zero-Write Read-Only MVP, Platform SUPER_ADMIN + AAL2 MFA 필수 -->
+
+### 10.1 라우트 및 접근 통제
+모든 관제 화면은 `src/proxy.ts` (`updateSession`)의 1차 엣지 가드와 각 서버 페이지의 `requirePlatformAdminWithMfa()` 2차 가드로 이중 보호되며, Phase 1에서는 **DB 쓰기 경로 0개(100% Read-Only)** 를 엄격히 준수합니다.
+- 사이드바 (`AppSidebar.tsx`): 서버 레이아웃(`(dashboard)/layout.tsx`)이 `public.users` 기반으로 확인한 `isPlatformSuperAdmin`이 `true`인 경우에만 **`DB Control`** 메뉴 그룹을 노출.
+- 라우트 구조:
+  - `/admin/db`: 통합 관제 Overview (Shared Supabase 상태, 6+1 동시 Writer 활동 보드, 보안 린트/정합성 요약 KPI, 최근 크로스앱 감사 이벤트 스트림)
+  - `/admin/db/telemetry`: PostgreSQL 텔레메트리 (테이블별 용량·Dead Tuple·Autovacuum, 커넥션 풀/장기 쿼리/락 블로킹, 적용 마이그레이션 이력 및 컷오버 대기 현황, `auth_login_attempts`/`operator_login_attempts` 계정 잠금 모니터링)
+  - `/admin/db/security`: 내장 Splinter 보안 린터(`admin_run_security_lint`), `source_app` 필터링 크로스앱 감사 로그 탐색기(JSON Diff 뷰어 포함), `tenant_api_keys` 미사용 키 및 `tenant_webhooks` 실패율 관제(`secret_key` 완전 배제)
+
+### 10.2 Server-Only 서비스 계층 (`src/services/db-control/`)
+모든 모듈 첫 줄에 `import 'server-only'`를 선언하고 `createUntypedAdminClient()`를 통해 서버에서만 실행합니다.
+- `health.service.ts`: Liveness(`checkPublicLiveness`) 및 상세 진단(`getPlatformDbHealth`)
+- `overview.service.ts`: `getDbControlOverview()` — 데이터소스 헬스, 6+1 앱(`ORDERAPP`, `G-MANAGER`, `WMS-G`, `GLIFE-WEB-APP`, `MOBILE-APP`, `STORE-INV`, `OPEN-API`, `GLIFE-DISPATCH`) 최근 활동 시각·24시간 트랜잭션 집계, 보안 린트 및 재고 할당 정합성 요약, 최신 `audit_logs` 15건
+- `telemetry.service.ts`: `getDbTelemetryDashboard()` — `admin_get_db_telemetry`, `admin_get_active_locks`, `auth_login_attempts`, `operator_login_attempts` 통합 조회
+- `security.service.ts`: `getDbSecurityDashboard(params)` — `admin_run_security_lint`, 플랫폼 전체 `audit_logs`(`source_app`/`action_type`/`entity_type`/검색 필터), `tenant_api_keys`, `tenant_webhooks`(시크릿 제외) 조회
+
+---
+
+## 11. Phase 2: 크로스앱 데이터 정합성 엔진 & Safe-Write 3단계 복구 (`/admin/db/integrity`)
+<!-- 작성일: 2026-12-10 | 원칙: Pure SELECT Preview + snapshot_hash ABA 방지 + Step-up MFA + Kill Switch -->
+
+### 11.1 11종 크로스앱 진단 룰 레지스트리 (`admin_run_integrity_scan`)
+- **ORDERAPP ↔ WMS**:
+  1. `ALLOC_DRIFT` (`CRITICAL`, 복구 가능): `inventory.allocated_qty ≠ SUM(활성 order_item_allocations)`
+  2. `ORPHAN_ALLOCATIONS` (`CRITICAL`, 복구 가능): `deleted_at IS NOT NULL` 또는 `status ∈ {SHIPPED, DISPATCHED, CANCELED}` 주문에 잔존하는 `order_item_allocations`
+- **G-MANAGER ↔ WMS**:
+  3. `CANCELLED_CATEGORY_ALLOCATIONS` (`HIGH`, 복구 가능): `orders.cancelled_categories`에 포함된 카테고리 품목에 잔존하는 `order_item_allocations`
+  4. `INVOICE_METADATA_MISSING` (`HIGH`, 리포트 전용): `INVOICED`/`SHIPPED` 활성 주문 중 `invoice_number`·`category_invoices` 모두 공백이거나 `invoice_date IS NULL`
+  5. `INVOICE_NUMBER_DUPLICATE` (`CRITICAL`, 리포트 전용 — 자동 수정 금지): `orders.invoice_number` 및 `orders.category_invoices` JSONB 값 전체 기준 중복 인보이스 번호 감지
+- **WMS-G ↔ WMS**:
+  6. `RESERVED_SLOT_OCCUPIED` (`HIGH`, 리포트 전용): 전용 예약 24슬롯(`1-R-01/02`, `2-L/R-01/02` F/A/B/C) 내 `STORED` 팔렛 침범
+  7. `DOUBLE_STACK_UPPER_LEVEL` (`HIGH`, 리포트 전용): 2단 적재 불가 상단 랙(`B`/`C`단)에 `stack_count >= 2` 팔렛 적치
+  8. `PALLET_TENANT_LOCATION_MISMATCH` (`HIGH`, 리포트 전용): `pallets.tenant_id ≠ locations.tenant_id`
+- **STORE-INV ↔ WMS**:
+  9. `STORE_INV_AUDIT_ORDER_ORPHAN` (`HIGH`, 리포트 전용): `inventory_audits.status = 'submitted'`인데 연결 `order_id` 누락 또는 삭제된 주문 참조
+- **GLIFE-DISPATCH**:
+  10. `DISPATCH_CONFLICTS` (`HIGH`, 리포트 전용): 미승인 동일 일자 트럭/기사 중복 배정 또는 비활성(`is_active = false`) 차량/기사 참조 배차
+  11. `DISPATCH_PENDING_REVIEWS` (`MEDIUM`, 리포트 전용): `dispatch_master_reviews` `PENDING` 대기 건 또는 `AWAITING_REPLY` 24시간 초과 / `REVIEW_REQUIRED` 적체
+
+### 11.2 Safe-Write 3단계 계약 & Step-up MFA / Kill Switch
+- **스냅샷 영속화**: `admin_run_integrity_scan(p_tenant_id, p_persist_findings)`가 `integrity_findings`에 `finding_fingerprint` 단위로 추이를 기록하고 0건 해소된 기존 `OPEN` 건은 자동 `RESOLVED` 전환.
+- **Preview (순수 `SELECT`)**: `admin_preview_repair_allocations`, `admin_preview_release_orphan_allocations`, `admin_preview_release_cancelled_cat_allocations` — 쓰기·롤백 없이 `(count, target_ids, snapshot_hash, diff)` 반환.
+- **Apply (원자적 커밋)**: `admin_apply_*` RPC는 `FOR UPDATE NOWAIT` 락 → `snapshot_hash` 재검증(ABA 충돌 시 `CONFLICT_STALE_PREVIEW` 롤백) → `p_target_ids`만 반영 → 동일 트랜잭션 내 `audit_logs` 불변 기록.
+- **애플리케이션 가드**: `applyIntegrityRepairAction`은 ① `DB_CONTROL_WRITE_ENABLED === 'true'` Kill Switch 확인, ② `requirePlatformAdminWithMfa({ requireRecentStepUp: true, maxStepUpAgeSeconds: 900 })` (최근 15분 이내 TOTP 재검증) 통과 후에만 실행. 재검증 만료 시 `StepUpMfaDialog`로 인라인 OTP 재인증을 유도.
+
+---
+
+## 12. Phase 3: 통합 테이블 거버넌스 (`/admin/db/explorer`) & `GLIFE-DISPATCH` 관제 (`/admin/db/dispatch`)
+<!-- 작성일: 2026-12-10 | 원칙: 화이트리스트 기반 Read-Only 브라우저, PII/시크릿 자동 마스킹 Export, TLJ Read-Only 경계 보장 -->
+
+### 12.1 통합 테이블 브라우저 & Safe Export (`/admin/db/explorer`)
+- **도메인 화이트리스트 레지스트리 (`explorer.service.ts`)**: `ORDERAPP`, `G-MANAGER`, `WMS-G`, `STORE-INV`, `GLIFE-DISPATCH`, `CORE` 6대 도메인에 속한 승인 테이블만 조회 허용(임의 테이블/시스템 카탈로그 직접 조회 차단).
+- **읽기 전용 원칙**: 테이블 스키마·Row 수·용량 및 페이지네이션 샘플(페이지당 50건) 조회만 제공하며, 개별 행 직접 수정/삭제는 제공하지 않음(Supabase Studio에 위임).
+- **PII / 시크릿 자동 마스킹 (서버 계층 강제)**:
+  - **완전 삭제(`[REDACTED]`)**: `pin_code`, `pin_hash`, `secret_key`, `hashed_secret`, `password_hash`, `access_token`, `refresh_token`, `rest_api_key`.
+  - **부분 마스킹**: `email`, `contact_email`, `phone`, `contact_phone`, `business_number`, `ip_address`, `recipient_to`, `recipient_cc`, `created_by_email`.
+- **감사 기록 강제 CSV Export (`exportExplorerTableCsvAction`)**: `requirePlatformAdminWithMfa()` 검증 후 최대 1,000건까지 마스킹된 CSV를 생성하고, 반환 전 `audit_logs`에 `action_type = 'DATA_EXPORT'`, `source_app = 'GLIFE-WEB-APP'`으로 불변 기록.
+
+### 12.2 `GLIFE-DISPATCH` 배차 관제 & TLJ 마스터 승인 (`/admin/db/dispatch`)
+- **TLJ Source Read-Only 불변 경계**: 외부 TLJ 시트에 쓰는 코드 경로는 전혀 존재하지 않으며, 오직 Shared Supabase의 `dispatch_*` 6개 테이블만 관제.
+- **TLJ 마스터 승인 큐 (`dispatch_master_reviews`)**:
+  - `PENDING` / `APPROVED` / `REJECTED` 상태별 후보 차량(`TRUCK`)·기사(`DRIVER`) 목록 조회.
+  - `reviewDispatchMasterAction(reviewId, decision, notes)`: `requirePlatformAdminWithMfa({ requireRecentStepUp: true, maxStepUpAgeSeconds: 900 })` + `DB_CONTROL_WRITE_ENABLED === 'true'` Kill Switch 검증 후 `approve_dispatch_master_review()` RPC(`FOR UPDATE NOWAIT` 원자적 잠금 + `dispatch_vehicles`/`dispatch_drivers` 업서트 + `dispatch_audit_logs` & `audit_logs` 동시 기록) 호출.
+- **배차 원장 · 차량/기사 마스터 · 동기화/감사 이력 뷰**: `dispatch_loads`(연결 `orders.order_no` 포함), `dispatch_vehicles`, `dispatch_drivers`, `dispatch_tlj_sync_runs`, `dispatch_audit_logs` 통합 조회.
+
+---
+
+## 13. Phase 4: 정기 자동 점검 스케줄러 & 중복 억제 경보 (`/admin/db/alerts`)
+<!-- 작성일: 2026-12-10 | 인프라: Vercel Schedules (schedule/v1beta private function), finding_fingerprint 디바운스 -->
+
+### 13.1 Vercel Schedules 프라이빗 스케줄 아키텍처
+- 레거시 공개 `crons` + `CRON_SECRET` 대신 **Vercel Schedules 프라이빗 `function` 타깃**(`@vercel/schedules` `handleSchedule` + `experimentalTriggers: [{ type: 'schedule/v1beta' }]`)을 채택해 외부 URL 노출을 제거.
+- 스케줄 정의 (`web-app/vercel.json`): `db-control-monitor` (`0 */6 * * *`, `America/New_York`, 매 6시간 정기 실행 — Hobby/Pro Jitter 한도 모두 안전).
+- **멱등성 보장**: `metadata.executionId`를 `public.db_monitor_runs.execution_id` (`UNIQUE`)에 기록해 중복 전달 시 즉시 스킵.
+- `src/proxy.ts` 매처에서 `api/schedules` 경로를 제외하여 프라이빗 스케줄러 호출이 로그인 리다이렉트에 차단되지 않도록 보장.
+
+### 13.2 `finding_fingerprint` 기반 알림 디바운스 & 경보 채널
+- **데이터 모델 (`20261211000400_phase4_db_monitor_and_alerts.sql`)**:
+  - `public.db_monitor_runs`: 실행 이력, 지연시간, 커넥션 점유율, 락 건수, 린터/정합성 이상 건수, 발송·억제 알림 수 저장.
+  - `public.db_alert_deliveries`: `(alert_key, finding_fingerprint, sent_at)` 기반 발송/억제 이력 (`SENT`, `SUPPRESSED_DEBOUNCE`, `SKIPPED_NO_CHANNEL`, `FAILED`).
+- **디바운스 규칙**: 동일 `(alert_key, finding_fingerprint)`로 최근 `DB_ALERT_DEBOUNCE_MINUTES`(기본 360분 = 6시간) 이내 `SENT` 이력이 있으면 `SUPPRESSED_DEBOUNCE`로 억제. 신규 이상이거나 대상 행 집합(`finding_fingerprint`)이 변경되면 즉시 경보 발송.
+- **외부 알림 웹훅**: `DB_CONTROL_ALERT_WEBHOOK_URL`(Slack/Discord/일반 JSON Webhook 호환) 및 선택적 `DB_CONTROL_ALERT_WEBHOOK_SECRET`(HMAC-SHA256 `X-GLIFE-Alert-Signature` 서명). 미설정 시 `SKIPPED_NO_CHANNEL`로 기록되며 `/admin/db/alerts` 인앱 콘솔에서 즉시 확인 가능.
+- **수동 즉시 점검**: `/admin/db/alerts`에서 `requirePlatformAdminWithMfa()` 검증 후 `triggerManualDbMonitorAction()`으로 온디맨드 실행 지원.

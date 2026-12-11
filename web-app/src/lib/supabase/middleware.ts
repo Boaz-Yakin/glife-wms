@@ -2,7 +2,37 @@ import { createServerClient } from '@supabase/ssr'
 import { NextResponse, type NextRequest } from 'next/server'
 import { resolveTenantFromHost } from '@/lib/tenant/resolver'
 
+const VALID_ROLES = new Set([
+  'SUPER_ADMIN',
+  'ADMIN',
+  'SUPERVISOR',
+  'PICKER',
+  'INSPECTOR',
+  'STORE',
+  'VENDOR',
+])
+
+function extractAppMetadataRole(user: { app_metadata?: Record<string, unknown> }): string | undefined {
+  const raw = user.app_metadata?.role ?? user.app_metadata?.user_role
+  if (typeof raw !== 'string') return undefined
+  const normalized = raw.trim().toUpperCase()
+  return VALID_ROLES.has(normalized) ? normalized : undefined
+}
+
 export async function updateSession(request: NextRequest) {
+  const pathname = request.nextUrl.pathname
+
+  // Allow public liveness probe, private Vercel Schedule triggers, and static/auth callback assets
+  if (
+    pathname.startsWith('/_next') ||
+    pathname.startsWith('/api/auth') ||
+    pathname.startsWith('/api/schedules') ||
+    pathname === '/api/health' ||
+    pathname.includes('.')
+  ) {
+    return NextResponse.next()
+  }
+
   // 테넌트 호스트네임 식별 및 컨텍스트 주입
   const host = request.headers.get('host') || 'localhost'
   const tenant = await resolveTenantFromHost(host)
@@ -30,10 +60,14 @@ export async function updateSession(request: NextRequest) {
           return request.cookies.getAll()
         },
         setAll(cookiesToSet) {
-          cookiesToSet.forEach(({ name, value, options }) => request.cookies.set(name, value))
+          cookiesToSet.forEach(({ name, value }) => request.cookies.set(name, value))
           supabaseResponse = NextResponse.next({
-            request,
+            request: {
+              headers: requestHeaders,
+            },
           })
+          supabaseResponse.headers.set('x-tenant-id', tenant.tenantId)
+          supabaseResponse.headers.set('x-tenant-code', tenant.code)
           cookiesToSet.forEach(({ name, value, options }) =>
             supabaseResponse.cookies.set(name, value, options)
           )
@@ -42,22 +76,18 @@ export async function updateSession(request: NextRequest) {
     }
   )
 
-  // Do not require auth for static assets or api auth callbacks
-  if (
-    request.nextUrl.pathname.startsWith('/_next') ||
-    request.nextUrl.pathname.startsWith('/api/auth') ||
-    request.nextUrl.pathname.includes('.')
-  ) {
-    return supabaseResponse
-  }
-
   const {
     data: { user },
   } = await supabase.auth.getUser()
 
   const url = request.nextUrl.clone()
+  const isDbControlApi = pathname.startsWith('/api/admin/db')
+  const isDbControlPage = pathname.startsWith('/admin/db')
 
-  if (!user && !request.nextUrl.pathname.startsWith('/login')) {
+  if (!user && !pathname.startsWith('/login')) {
+    if (isDbControlApi) {
+      return NextResponse.json({ error: 'Authentication required' }, { status: 401 })
+    }
     url.pathname = '/login'
     return NextResponse.redirect(url)
   }
@@ -65,26 +95,45 @@ export async function updateSession(request: NextRequest) {
   if (user) {
     const requiresPasswordChange = user.user_metadata?.requires_password_change === true
 
-    if (requiresPasswordChange && request.nextUrl.pathname !== '/change-password') {
+    if (requiresPasswordChange && pathname !== '/change-password') {
       url.pathname = '/change-password'
       return NextResponse.redirect(url)
     }
 
-    if (!requiresPasswordChange && request.nextUrl.pathname === '/change-password') {
+    if (!requiresPasswordChange && pathname === '/change-password') {
       url.pathname = '/dashboard'
       return NextResponse.redirect(url)
     }
-    const role = (
-      user.app_metadata?.role ||
-      user.app_metadata?.user_role ||
-      user.user_metadata?.role ||
-      user.user_metadata?.user_role
-    ) as string | undefined
 
-    if (role === 'PICKER' || role === 'INSPECTOR') {
-      // Not allowed in web-app
-      // In a real app, you might want to redirect them to a specific error page,
-      // but for now redirecting to login will force them out if they try to access.
+    // NEVER trust user_metadata for role (user-modifiable via auth.updateUser).
+    // Resolve from server-controlled app_metadata, falling back to public.users lookup.
+    let role = extractAppMetadataRole(user)
+    let isActive = true
+
+    if (!role || isDbControlPage || isDbControlApi) {
+      const { data: profile } = await supabase
+        .from('users')
+        .select('role, status')
+        .eq('id', user.id)
+        .maybeSingle()
+
+      if (profile) {
+        if (typeof profile.role === 'string') {
+          const dbRole = profile.role.trim().toUpperCase()
+          if (VALID_ROLES.has(dbRole)) {
+            role = dbRole
+          }
+        }
+        if (profile.status && profile.status !== 'ACTIVE') {
+          isActive = false
+        }
+      }
+    }
+
+    if (!isActive || role === 'PICKER' || role === 'INSPECTOR') {
+      if (isDbControlApi) {
+        return NextResponse.json({ error: 'Forbidden' }, { status: 403 })
+      }
       url.pathname = '/login'
       return NextResponse.redirect(url)
     }
@@ -94,18 +143,44 @@ export async function updateSession(request: NextRequest) {
     const isMfaPending = aalData?.nextLevel === 'aal2' && aalData?.currentLevel !== 'aal2'
 
     if (isMfaPending) {
-      // User must verify OTP before accessing any protected pages
-      if (request.nextUrl.pathname !== '/login') {
+      if (isDbControlApi) {
+        return NextResponse.json({ error: 'MFA verification (AAL2) required' }, { status: 403 })
+      }
+      if (pathname !== '/login') {
         url.pathname = '/login'
         return NextResponse.redirect(url)
       }
       return supabaseResponse
     }
 
+    // Strict Platform Control Plane protection (/admin/db/* and /api/admin/db/*)
+    // Requires SUPER_ADMIN + enrolled & verified AAL2 (even if user never enrolled TOTP)
+    if (isDbControlPage || isDbControlApi) {
+      if (role !== 'SUPER_ADMIN') {
+        if (isDbControlApi) {
+          return NextResponse.json({ error: 'Forbidden: SUPER_ADMIN required' }, { status: 403 })
+        }
+        url.pathname = '/dashboard'
+        return NextResponse.redirect(url)
+      }
+
+      if (aalData?.currentLevel !== 'aal2') {
+        if (isDbControlApi) {
+          return NextResponse.json(
+            { error: 'MFA enrollment & AAL2 verification required for DB Control Plane' },
+            { status: 403 }
+          )
+        }
+        url.pathname = '/settings/security'
+        url.searchParams.set('enforce_mfa', '1')
+        return NextResponse.redirect(url)
+      }
+    }
+
     if (role === 'SUPERVISOR') {
       if (
-        request.nextUrl.pathname.startsWith('/master') ||
-        request.nextUrl.pathname.startsWith('/settings/users')
+        pathname.startsWith('/master') ||
+        pathname.startsWith('/settings/users')
       ) {
         url.pathname = '/dashboard'
         return NextResponse.redirect(url)
@@ -116,20 +191,20 @@ export async function updateSession(request: NextRequest) {
     if (
       tenant.settings.onboarding_completed === false &&
       (role === 'ADMIN' || role === 'SUPER_ADMIN') &&
-      !request.nextUrl.pathname.startsWith('/onboarding') &&
-      !request.nextUrl.pathname.startsWith('/settings') &&
-      !request.nextUrl.pathname.startsWith('/api')
+      !pathname.startsWith('/onboarding') &&
+      !pathname.startsWith('/settings') &&
+      !pathname.startsWith('/api')
     ) {
       url.pathname = '/onboarding'
       return NextResponse.redirect(url)
     }
 
-    if (request.nextUrl.pathname === '/') {
+    if (pathname === '/') {
       url.pathname = '/dashboard'
       return NextResponse.redirect(url)
     }
-    
-    if (request.nextUrl.pathname === '/login') {
+
+    if (pathname === '/login') {
       url.pathname = '/dashboard'
       return NextResponse.redirect(url)
     }

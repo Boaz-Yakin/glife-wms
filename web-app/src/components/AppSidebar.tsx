@@ -3,7 +3,7 @@
 import * as React from "react"
 import Link from "next/link"
 import { usePathname, useRouter } from "next/navigation"
-import { LayoutDashboard, PackageSearch, ClipboardList, Database, Settings, LogOut, Package2, UserCog, ChevronDown, LifeBuoy } from "lucide-react"
+import { LayoutDashboard, PackageSearch, ClipboardList, Database, Settings, LogOut, Package2, UserCog, ChevronDown, LifeBuoy, ShieldCheck } from "lucide-react"
 import { createClient } from "@/lib/supabase/client"
 import { TenantContext } from "@/lib/tenant/types"
 import { cn } from "cn"
@@ -25,9 +25,10 @@ import {
 
 interface AppSidebarProps extends React.ComponentProps<typeof Sidebar> {
   tenant?: TenantContext;
+  isPlatformSuperAdmin?: boolean;
 }
 
-export function AppSidebar({ tenant, ...props }: AppSidebarProps) {
+export function AppSidebar({ tenant, isPlatformSuperAdmin = false, ...props }: AppSidebarProps) {
   const pathname = usePathname()
   const router = useRouter()
   const supabase = createClient()
@@ -37,6 +38,7 @@ export function AppSidebar({ tenant, ...props }: AppSidebarProps) {
     "Inventory": pathname.startsWith("/inventory"),
     "Master Data": pathname.startsWith("/master") || pathname.startsWith("/vendor"),
     "Settings": pathname.startsWith("/settings"),
+    "DB Control": pathname.startsWith("/admin/db"),
   }))
 
   // Auto-sync active section on route change:
@@ -46,6 +48,7 @@ export function AppSidebar({ tenant, ...props }: AppSidebarProps) {
       "Inventory": pathname.startsWith("/inventory"),
       "Master Data": pathname.startsWith("/master") || pathname.startsWith("/vendor"),
       "Settings": pathname.startsWith("/settings"),
+      "DB Control": pathname.startsWith("/admin/db"),
     })
   }, [pathname])
 
@@ -120,6 +123,24 @@ export function AppSidebar({ tenant, ...props }: AppSidebarProps) {
         { title: "Users", url: "/settings/users" },
       ]
     },
+    ...(isPlatformSuperAdmin
+      ? [
+          {
+            title: "DB Control",
+            url: "/admin/db",
+            icon: ShieldCheck,
+            items: [
+              { title: "Control Overview", url: "/admin/db" },
+              { title: "Integrity Engine", url: "/admin/db/integrity" },
+              { title: "Table Explorer", url: "/admin/db/explorer" },
+              { title: "GLIFE-DISPATCH", url: "/admin/db/dispatch" },
+              { title: "DB Telemetry & Locks", url: "/admin/db/telemetry" },
+              { title: "Security Lint & Audit", url: "/admin/db/security" },
+              { title: "Alerts & Schedules", url: "/admin/db/alerts" },
+            ],
+          },
+        ]
+      : []),
   ]
 
   return (

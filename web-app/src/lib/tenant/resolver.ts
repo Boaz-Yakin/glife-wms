@@ -4,11 +4,18 @@ import { TenantContext, TenantSettings } from './types'
 // 메모리 캐시 (TTL 60초)
 const tenantCache = new Map<string, { data: TenantContext; expiresAt: number }>()
 const CACHE_TTL_MS = 60 * 1000
+const SAFE_HOSTNAME_RE = /^[a-z0-9.-]{1,253}$/
+const SAFE_SUBDOMAIN_RE = /^[a-z0-9-]{1,63}$/
 
-const getAdminClient = () => {
-  const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL || ''
-  const serviceKey = process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY || ''
-  return createClient(supabaseUrl, serviceKey)
+function getOptionalAdminClient() {
+  const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL
+  const serviceKey = process.env.SUPABASE_SERVICE_ROLE_KEY
+  if (!supabaseUrl || !serviceKey) {
+    return null
+  }
+  return createClient(supabaseUrl, serviceKey, {
+    auth: { persistSession: false, autoRefreshToken: false },
+  })
 }
 
 // Glife 기본 테넌트 폴백 (Zero-Downtime 및 로컬 개발용)
@@ -37,8 +44,11 @@ const GLIFE_FALLBACK: TenantContext = {
 }
 
 export async function resolveTenantFromHost(hostname: string): Promise<TenantContext> {
-  // 포트 번호 제거 (e.g. localhost:3000 -> localhost)
-  const cleanHost = hostname.split(':')[0].toLowerCase()
+  // 포트 번호 제거 및 화이트리스트 정규식 검증 (PostgREST filter injection 차단)
+  const cleanHost = hostname.split(':')[0].trim().toLowerCase()
+  if (!SAFE_HOSTNAME_RE.test(cleanHost)) {
+    return GLIFE_FALLBACK
+  }
 
   // 1. 캐시 검사
   const cached = tenantCache.get(cleanHost)
@@ -46,12 +56,13 @@ export async function resolveTenantFromHost(hostname: string): Promise<TenantCon
     return cached.data
   }
 
-  // 2. 로컬호스트나 IP 주소는 기본 Glife 테넌트 반환
+  // 2. 로컬호스트나 Vercel 기본 프리뷰/프로덕션 도메인은 기본 Glife 테넌트 반환
   if (
     cleanHost === 'localhost' ||
     cleanHost === '127.0.0.1' ||
     cleanHost.endsWith('.local') ||
-    cleanHost.includes('vercel.app')
+    cleanHost === 'vercel.app' ||
+    cleanHost.endsWith('.vercel.app')
   ) {
     tenantCache.set(cleanHost, { data: GLIFE_FALLBACK, expiresAt: Date.now() + CACHE_TTL_MS })
     return GLIFE_FALLBACK
@@ -59,10 +70,14 @@ export async function resolveTenantFromHost(hostname: string): Promise<TenantCon
 
   // 3. 서브도메인 추출 (e.g. acme.wms-saas.com -> acme)
   const parts = cleanHost.split('.')
-  const subdomain = parts.length > 2 ? parts[0] : null
+  const rawSubdomain = parts.length > 2 ? parts[0] : null
+  const subdomain = rawSubdomain && SAFE_SUBDOMAIN_RE.test(rawSubdomain) ? rawSubdomain : null
 
   try {
-    const supabase = getAdminClient()
+    const supabase = getOptionalAdminClient()
+    if (!supabase) {
+      return GLIFE_FALLBACK
+    }
 
     let query = supabase
       .from('tenants')
@@ -84,7 +99,7 @@ export async function resolveTenantFromHost(hostname: string): Promise<TenantCon
     const { data: tenant, error } = await query.maybeSingle()
 
     if (error || !tenant) {
-      console.warn(`[TenantResolver] No tenant found for host: ${cleanHost}. Falling back to default.`);
+      console.warn(`[TenantResolver] No tenant found for host: ${cleanHost}. Falling back to default.`)
       return GLIFE_FALLBACK
     }
 
@@ -101,7 +116,6 @@ export async function resolveTenantFromHost(hostname: string): Promise<TenantCon
       settings: (settingsData as TenantSettings) || GLIFE_FALLBACK.settings,
     }
 
-    // 캐시에 저장
     tenantCache.set(cleanHost, { data: context, expiresAt: Date.now() + CACHE_TTL_MS })
     return context
   } catch (err) {
@@ -109,4 +123,3 @@ export async function resolveTenantFromHost(hostname: string): Promise<TenantCon
     return GLIFE_FALLBACK
   }
 }
-

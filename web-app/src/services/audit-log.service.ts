@@ -1,16 +1,19 @@
 "use server"
 
-import { createClient } from "@supabase/supabase-js"
+import { createUntypedAdminClient } from "@/lib/supabase/admin"
 import { getCurrentTenant } from "@/lib/tenant/context"
 import { applyPostgrestMultiSearch } from "@/lib/search-utils"
 
-const getAdminClient = () => {
-  const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL || ""
-  const serviceKey = process.env.SUPABASE_SERVICE_ROLE_KEY || ""
-  return createClient(supabaseUrl, serviceKey, {
-    auth: { autoRefreshToken: false, persistSession: false },
-  })
-}
+export type AuditSourceApp =
+  | "ORDERAPP"
+  | "G-MANAGER"
+  | "WMS-G"
+  | "GLIFE-WEB-APP"
+  | "MOBILE-APP"
+  | "STORE-INV"
+  | "OPEN-API"
+  | "GLIFE-DISPATCH"
+  | "SYSTEM"
 
 export type AuditActionType =
   | "INVENTORY_ADJUST"
@@ -33,17 +36,18 @@ export type AuditEntityType =
 
 export interface AuditLogEntry {
   id: string
-  tenant_id: string
+  tenant_id: string | null
   actor_id?: string | null
   actor_name?: string | null
   actor_role?: string | null
+  source_app?: AuditSourceApp | string | null
   action_type: AuditActionType
   entity_type: AuditEntityType
   entity_id?: string | null
   description: string
   ip_address?: string | null
   user_agent?: string | null
-  diff_data?: Record<string, any> | null
+  diff_data?: Record<string, unknown> | null
   created_at: string
 }
 
@@ -52,6 +56,7 @@ export interface GetAuditLogsParams {
   limit?: number
   actionType?: string
   entityType?: string
+  sourceApp?: string
   search?: string
 }
 
@@ -67,7 +72,7 @@ export async function getTenantAuditLogs(
 }> {
   try {
     const tenantCtx = await getCurrentTenant()
-    const supabase = getAdminClient()
+    const supabase = createUntypedAdminClient()
 
     const page = params?.page || 1
     const limit = params?.limit || 20
@@ -86,8 +91,12 @@ export async function getTenantAuditLogs(
       query = query.eq("entity_type", params.entityType)
     }
 
+    if (params?.sourceApp && params.sourceApp !== "ALL") {
+      query = query.eq("source_app", params.sourceApp)
+    }
+
     if (params?.search) {
-      query = applyPostgrestMultiSearch(query, ['description', 'actor_name', 'entity_id'], params.search)
+      query = applyPostgrestMultiSearch(query, ["description", "actor_name", "entity_id"], params.search)
     }
 
     const { data, count, error } = await query
@@ -96,7 +105,6 @@ export async function getTenantAuditLogs(
 
     if (error) {
       console.warn("Failed to fetch audit logs:", error.message)
-      // DDL 테이블 미적용 환경에서도 목 데이터로 안전 폴백
       return {
         logs: getFallbackAuditLogs(tenantCtx.tenantId),
         totalCount: 3,
@@ -105,46 +113,47 @@ export async function getTenantAuditLogs(
     }
 
     return {
-      logs: data || [],
+      logs: (data as AuditLogEntry[] | null) ?? [],
       totalCount: count || (data?.length || 0),
       error: null,
     }
-  } catch (err: any) {
+  } catch (err: unknown) {
     console.error("getTenantAuditLogs error:", err)
     return {
       logs: [],
       totalCount: 0,
-      error: err.message || "Failed to load audit logs",
+      error: err instanceof Error ? err.message : "Failed to load audit logs",
     }
   }
 }
 
 /**
- * 보안 감사 이벤트 불변 기록
+ * 보안 감사 이벤트 불변 기록 (서버 전용 source_app 주입)
  */
 export async function recordAuditEvent(entry: {
-  tenantId?: string
+  tenantId?: string | null
   actorId?: string
   actorName?: string
   actorRole?: string
+  sourceApp?: AuditSourceApp
   actionType: AuditActionType
   entityType: AuditEntityType
   entityId?: string
   description: string
-  diffData?: Record<string, any>
+  diffData?: Record<string, unknown>
   ipAddress?: string
   userAgent?: string
 }): Promise<{ success: boolean; error: string | null }> {
   try {
-    const supabase = getAdminClient()
-    let tenantId = entry.tenantId
+    const supabase = createUntypedAdminClient()
+    let tenantId: string | null = entry.tenantId ?? null
 
-    if (!tenantId) {
+    if (entry.tenantId === undefined) {
       const tenantCtx = await getCurrentTenant()
       tenantId = tenantCtx.tenantId
     }
 
-    const { error } = await supabase.from("audit_logs").insert({
+    const basePayload = {
       tenant_id: tenantId,
       actor_id: entry.actorId || null,
       actor_name: entry.actorName || "시스템 관리자",
@@ -153,10 +162,25 @@ export async function recordAuditEvent(entry: {
       entity_type: entry.entityType,
       entity_id: entry.entityId || null,
       description: entry.description,
-      ip_address: entry.ipAddress || "127.0.0.1",
-      user_agent: entry.userAgent || "Mozilla/5.0 (Windows NT 10.0; Win64; x64)",
+      ip_address: entry.ipAddress || null,
+      user_agent: entry.userAgent || null,
       diff_data: entry.diffData || null,
+    }
+
+    // Try inserting with source_app (Phase 0 schema), gracefully falling back if migration not yet applied
+    const { error } = await supabase.from("audit_logs").insert({
+      ...basePayload,
+      source_app: entry.sourceApp ?? "GLIFE-WEB-APP",
     })
+
+    if (error && error.code === "42703") {
+      const fallbackRes = await supabase.from("audit_logs").insert(basePayload)
+      if (fallbackRes.error) {
+        console.warn("recordAuditEvent db fallback error:", fallbackRes.error.message)
+        return { success: false, error: fallbackRes.error.message }
+      }
+      return { success: true, error: null }
+    }
 
     if (error) {
       console.warn("recordAuditEvent db error:", error.message)
@@ -164,9 +188,9 @@ export async function recordAuditEvent(entry: {
     }
 
     return { success: true, error: null }
-  } catch (err: any) {
+  } catch (err: unknown) {
     console.error("recordAuditEvent error:", err)
-    return { success: false, error: err.message }
+    return { success: false, error: err instanceof Error ? err.message : "Failed to record audit event" }
   }
 }
 
@@ -185,6 +209,7 @@ export async function generateAuditLogsCsv(): Promise<{
     const headers = [
       "Log ID",
       "Timestamp (UTC)",
+      "Source App",
       "Actor Name",
       "Actor Role",
       "Action Type",
@@ -198,6 +223,7 @@ export async function generateAuditLogsCsv(): Promise<{
     const rows = logs.map((log) => [
       log.id,
       log.created_at,
+      log.source_app || "GLIFE-WEB-APP",
       `"${(log.actor_name || "").replace(/"/g, '""')}"`,
       log.actor_role || "",
       log.action_type,
@@ -212,8 +238,12 @@ export async function generateAuditLogsCsv(): Promise<{
     const filename = `audit-logs-export-${new Date().toISOString().slice(0, 10)}.csv`
 
     return { csv: csvContent, filename, error: null }
-  } catch (err: any) {
-    return { csv: "", filename: "", error: err.message }
+  } catch (err: unknown) {
+    return {
+      csv: "",
+      filename: "",
+      error: err instanceof Error ? err.message : "Failed to export audit logs",
+    }
   }
 }
 
@@ -224,6 +254,7 @@ function getFallbackAuditLogs(tenantId: string): AuditLogEntry[] {
       tenant_id: tenantId,
       actor_name: "시스템 관리자 (Paul Lim)",
       actor_role: "SUPER_ADMIN",
+      source_app: "GLIFE-WEB-APP",
       action_type: "PLAN_CHANGE",
       entity_type: "SUBSCRIPTION",
       entity_id: "SUB-20261103-01",
@@ -236,6 +267,7 @@ function getFallbackAuditLogs(tenantId: string): AuditLogEntry[] {
       tenant_id: tenantId,
       actor_name: "Paul Lim",
       actor_role: "SUPER_ADMIN",
+      source_app: "GLIFE-WEB-APP",
       action_type: "USER_ROLE_CHANGE",
       entity_type: "USER",
       entity_id: "4089170153",
@@ -248,6 +280,7 @@ function getFallbackAuditLogs(tenantId: string): AuditLogEntry[] {
       tenant_id: tenantId,
       actor_name: "현장 검수자 (Inspector 1)",
       actor_role: "INSPECTOR",
+      source_app: "MOBILE-APP",
       action_type: "INVENTORY_ADJUST",
       entity_type: "INVENTORY",
       entity_id: "LOC-A01A",
