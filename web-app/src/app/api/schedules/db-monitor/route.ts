@@ -2,6 +2,7 @@ import { handleSchedule } from '@vercel/schedules'
 import { runAutomatedDbMonitor } from '@/services/db-control/monitor.service'
 
 export const dynamic = 'force-dynamic'
+export const maxDuration = 60
 
 /**
  * Private Vercel Schedule target (`schedule/v1beta`).
