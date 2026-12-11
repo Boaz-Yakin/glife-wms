@@ -80,17 +80,32 @@ export async function getDbTelemetryDashboard(): Promise<DbTelemetryDashboardDat
       ? (locksRes.data as { locks_and_long_queries?: DbActiveLockEntry[] })
       : null
 
+  const telemetrySnapshot = (!telemetryRes.error && telemetryRes.data
+    ? telemetryRes.data
+    : null) as DbTelemetrySnapshot | null
+
+  const hasStrictRlsCutover = Boolean(
+    telemetrySnapshot?.recent_migrations?.some(
+      (m) =>
+        m.version === '20261211000500' ||
+        m.version === '20261211000200' ||
+        (m.name && m.name.includes('strict_rls_anon_lockdown'))
+    )
+  )
+
   return {
     capturedAt: new Date().toISOString(),
     dbLatencyMs,
-    telemetry: (!telemetryRes.error && telemetryRes.data ? telemetryRes.data : null) as DbTelemetrySnapshot | null,
+    telemetry: telemetrySnapshot,
     activeLocks: Array.isArray(rawLocksObj?.locks_and_long_queries)
       ? rawLocksObj.locks_and_long_queries
       : [],
     lockouts,
-    pendingCutoverMigration: {
-      filename: 'supabase/migrations_pending_cutover/20261211000200_phase0_strict_rls_anon_lockdown.sql',
-      reason: 'WMS-G (CJ-Inv) Vercel 재배포(service_role + bcrypt PIN RPC) 완료 직후 적용 예정',
-    },
+    pendingCutoverMigration: hasStrictRlsCutover
+      ? null
+      : {
+          filename: 'supabase/migrations/20261211000500_phase0_strict_rls_anon_lockdown.sql',
+          reason: 'WMS-G (CJ-Inv) Vercel 재배포 완료 직후 strict anon RLS 컷오버 대기',
+        },
   }
 }

@@ -169,7 +169,7 @@ export interface DbTelemetryDashboardData {
   pendingCutoverMigration: {
     filename: string
     reason: string
-  }
+  } | null
 }
 
 export interface DbSecurityDashboardData {

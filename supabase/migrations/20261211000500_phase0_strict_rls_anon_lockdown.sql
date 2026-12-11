@@ -1,19 +1,15 @@
 -- ==============================================================================
--- Phase 0 (Part 2 - STAGED FOR CUTOVER):
+-- Phase 0 (Part 2 - CUTOVER EXECUTED):
 -- Strict anon Lockdown, Fail-Closed get_current_tenant_id(), and security_invoker Views
--- Target: WMS Shared Supabase PostgreSQL
+-- Target: WMS Shared Supabase PostgreSQL (wms-app / xafuvgescooxnovifpwm)
 -- Ref: docs/web-app/03_TRD.md Section 9.2
 --
--- PRE-PUSH CHECKLIST (DO NOT MOVE TO supabase/migrations/ UNTIL ALL 3 PASS):
---   [ ] 1. WMS-G (CJ-Inv) PalletService / OperatorService switched from createClient() (anon)
---          to createAdminClient() (service_role) + verify_warehouse_operator_pin() RPC.
---   [ ] 2. G-MANAGER production env confirmed to have SUPABASE_SERVICE_ROLE_KEY set
---          (no silent fallback to ANON_KEY).
---   [ ] 3. Every active authenticated user in public.users has non-null tenant_id
---          (or SUPER_ADMIN role).
---
--- How to activate after checklist passes:
---   Move this file into supabase/migrations/ and run `supabase db push`.
+-- PRE-PUSH CHECKLIST (ALL VERIFIED BEFORE APPLY):
+--   [x] 1. WMS-G (CJ-Inv) + STORE-INV deployed on Vercel (a62d2e2) using service_role
+--          + verify_warehouse_operator_pin() bcrypt RPC; zero browser anon calls.
+--   [x] 2. GLIFE-WEB-APP, G-MANAGER, ORDERAPP, WMS-G all confirmed to have
+--          SUPABASE_SERVICE_ROLE_KEY in Vercel Production.
+--   [x] 3. Verified activeMissingTenant = 0 and missingPinHash = 0 in production DB.
 -- ==============================================================================
 
 -- 1. Make get_current_tenant_id() strictly fail-closed (returns NULL for anon)
@@ -27,7 +23,6 @@ AS $$
 DECLARE
     v_id UUID;
 BEGIN
-    -- Explicit transaction-local setting or app_metadata JWT claim
     v_id := COALESCE(
         NULLIF(current_setting('app.current_tenant_id', true), '')::UUID,
         NULLIF(auth.jwt() -> 'app_metadata' ->> 'tenant_id', '')::UUID,
@@ -101,8 +96,9 @@ BEGIN
     END LOOP;
 END $$;
 
--- 3. Lock down WMS-G (CJ-Inv) tables: pallets, pallet_histories, warehouse_operators
+-- 3. Lock down WMS-G (CJ-Inv) tables: pallets, pallet_histories, sandy_springs_*, warehouse_operators
 DROP POLICY IF EXISTS "Allow all for authenticated/anon on pallets" ON public.pallets;
+DROP POLICY IF EXISTS "pallets_tenant_isolation" ON public.pallets;
 CREATE POLICY "pallets_tenant_isolation"
 ON public.pallets
 FOR ALL
@@ -117,6 +113,8 @@ WITH CHECK (
 );
 
 DROP POLICY IF EXISTS "Allow all for authenticated/anon on pallet_histories" ON public.pallet_histories;
+DROP POLICY IF EXISTS "pallet_histories_tenant_select" ON public.pallet_histories;
+DROP POLICY IF EXISTS "pallet_histories_tenant_insert" ON public.pallet_histories;
 CREATE POLICY "pallet_histories_tenant_select"
 ON public.pallet_histories
 FOR SELECT
@@ -143,9 +141,60 @@ WITH CHECK (
     )
 );
 
+-- Sandy Springs tables (WMS-G)
+DROP POLICY IF EXISTS "Allow all for authenticated/anon on sandy_springs_items" ON public.sandy_springs_items;
+DROP POLICY IF EXISTS "sandy_springs_items_tenant_isolation" ON public.sandy_springs_items;
+CREATE POLICY "sandy_springs_items_tenant_isolation"
+ON public.sandy_springs_items
+FOR ALL
+TO authenticated
+USING (
+    public.is_platform_super_admin()
+    OR tenant_id = public.get_current_tenant_id()
+)
+WITH CHECK (
+    public.is_platform_super_admin()
+    OR tenant_id = public.get_current_tenant_id()
+);
+ALTER TABLE public.sandy_springs_items ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.sandy_springs_items FORCE ROW LEVEL SECURITY;
+
+DROP POLICY IF EXISTS "Allow all for authenticated/anon on sandy_springs_item_historie" ON public.sandy_springs_item_histories;
+DROP POLICY IF EXISTS "sandy_springs_item_histories_tenant_select" ON public.sandy_springs_item_histories;
+DROP POLICY IF EXISTS "sandy_springs_item_histories_tenant_insert" ON public.sandy_springs_item_histories;
+CREATE POLICY "sandy_springs_item_histories_tenant_select"
+ON public.sandy_springs_item_histories
+FOR SELECT
+TO authenticated
+USING (
+    public.is_platform_super_admin()
+    OR EXISTS (
+        SELECT 1 FROM public.sandy_springs_items s
+        WHERE s.id = sandy_springs_item_histories.item_id
+          AND s.tenant_id = public.get_current_tenant_id()
+    )
+);
+
+CREATE POLICY "sandy_springs_item_histories_tenant_insert"
+ON public.sandy_springs_item_histories
+FOR INSERT
+TO authenticated
+WITH CHECK (
+    public.is_platform_super_admin()
+    OR EXISTS (
+        SELECT 1 FROM public.sandy_springs_items s
+        WHERE s.id = sandy_springs_item_histories.item_id
+          AND s.tenant_id = public.get_current_tenant_id()
+    )
+);
+ALTER TABLE public.sandy_springs_item_histories ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.sandy_springs_item_histories FORCE ROW LEVEL SECURITY;
+
+-- warehouse_operators
 DROP POLICY IF EXISTS "Allow select operators" ON public.warehouse_operators;
 DROP POLICY IF EXISTS "Allow insert operators" ON public.warehouse_operators;
 DROP POLICY IF EXISTS "Allow update operators" ON public.warehouse_operators;
+DROP POLICY IF EXISTS "warehouse_operators_admin_manage" ON public.warehouse_operators;
 
 CREATE POLICY "warehouse_operators_admin_manage"
 ON public.warehouse_operators
@@ -202,6 +251,7 @@ UPDATE public.warehouse_operators SET pin_code = NULL WHERE pin_hash IS NOT NULL
 
 -- 4. Restrict tenants & tenant_settings from anon business info exposure
 DROP POLICY IF EXISTS "Allow read tenants" ON public.tenants;
+DROP POLICY IF EXISTS "Allow authenticated read own tenant" ON public.tenants;
 CREATE POLICY "Allow authenticated read own tenant"
 ON public.tenants
 FOR SELECT
@@ -212,6 +262,7 @@ USING (
 );
 
 DROP POLICY IF EXISTS "Allow read tenant_settings" ON public.tenant_settings;
+DROP POLICY IF EXISTS "Allow authenticated read own tenant_settings" ON public.tenant_settings;
 CREATE POLICY "Allow authenticated read own tenant_settings"
 ON public.tenant_settings
 FOR SELECT
@@ -221,13 +272,16 @@ USING (
     OR tenant_id = public.get_current_tenant_id()
 );
 
--- 5. Fix SECURITY DEFINER views -> security_invoker = true (P0-4)
+-- 5. Fix all SECURITY DEFINER views -> security_invoker = true (P0-4)
 ALTER VIEW public.v_warehouse_summary SET (security_invoker = true);
 ALTER VIEW public.items_with_pricing SET (security_invoker = true);
+ALTER VIEW public.v_store_item_targets SET (security_invoker = true);
 
 REVOKE SELECT ON public.items_with_pricing FROM anon;
 REVOKE SELECT ON public.v_warehouse_summary FROM anon;
+REVOKE SELECT ON public.v_store_item_targets FROM anon;
 GRANT SELECT ON public.items_with_pricing TO authenticated, service_role;
 GRANT SELECT ON public.v_warehouse_summary TO authenticated, service_role;
+GRANT SELECT ON public.v_store_item_targets TO authenticated, service_role;
 
 NOTIFY pgrst, 'reload schema';

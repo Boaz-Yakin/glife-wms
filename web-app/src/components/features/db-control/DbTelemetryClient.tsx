@@ -275,17 +275,26 @@ export function DbTelemetryClient({ data }: DbTelemetryClientProps) {
             </CardDescription>
           </CardHeader>
           <CardContent className="pt-4 space-y-3">
-            <div className="rounded-md border border-amber-500/40 bg-amber-500/10 p-3 text-xs space-y-1">
-              <div className="font-semibold text-amber-800 dark:text-amber-300">
-                ⏳ 컷오버 대기 마이그레이션 1건
+            {data.pendingCutoverMigration ? (
+              <div className="rounded-md border border-amber-500/40 bg-amber-500/10 p-3 text-xs space-y-1">
+                <div className="font-semibold text-amber-800 dark:text-amber-300">
+                  ⏳ 컷오버 대기 마이그레이션 1건
+                </div>
+                <div className="font-mono text-[11px] break-all">
+                  {data.pendingCutoverMigration.filename}
+                </div>
+                <div className="text-[11px] text-muted-foreground">
+                  {data.pendingCutoverMigration.reason}
+                </div>
               </div>
-              <div className="font-mono text-[11px] break-all">
-                {data.pendingCutoverMigration.filename}
+            ) : (
+              <div className="rounded-md border border-emerald-500/40 bg-emerald-500/10 p-3 text-xs flex items-center gap-2 text-emerald-700 dark:text-emerald-400">
+                <CheckCircle2 className="w-4 h-4 shrink-0" />
+                <span>
+                  Phase 0 Strict RLS 컷오버 완료 — 대기 중인 마이그레이션이 없습니다.
+                </span>
               </div>
-              <div className="text-[11px] text-muted-foreground">
-                {data.pendingCutoverMigration.reason}
-              </div>
-            </div>
+            )}
 
             <div className="max-h-72 overflow-y-auto border rounded-md">
               <Table>

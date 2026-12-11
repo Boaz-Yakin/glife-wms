@@ -1220,7 +1220,7 @@
   - `package.json`: `server-only` 선언 및 `db:types` 스크립트 추가
 - [x] 93.7 [DB 1차 적용 및 타입 동기화] 원격 Shared Supabase(`wms-app`)에 `20261125180000`/`20261208190000` 히스토리 정합화 후 `20261211000000`·`20261211000100` 프로덕션 푸시 완료, `web-app/src/types/supabase.ts` 54개 전체 테이블 최신화 완료
 - [x] 93.8 [WMS-G (CJ-Inv) 코드 컷오버 준비] `CJ-Inv/src/lib/supabase/server.ts`(`service_role` 우선 전환) 및 `CJ-Inv/src/services/auth.service.ts`(`verify_warehouse_operator_pin` bcrypt + 잠금 RPC 전환) 적용 완료, `WMS/web-app/src/services/operator.service.ts`에서 `pin_code` 조회 제거
-- [ ] 93.9 [최종 컷오버 대기] `CJ-Inv` Vercel 프로덕션 배포(및 `SUPABASE_SERVICE_ROLE_KEY` 확인) 직후 `supabase/migrations_pending_cutover/20261211000200_phase0_strict_rls_anon_lockdown.sql`을 `supabase/migrations/`로 이동 후 `npx supabase db push --remote --yes` 실행
+- [x] 93.9 [최종 컷오버 완료] `CJ-Inv (WMS-G)` Vercel 프로덕션 배포(`a62d2e2`, `SUPABASE_SERVICE_ROLE_KEY` 확인) 직후 `supabase/migrations/20261211000500_phase0_strict_rls_anon_lockdown.sql` (`sandy_springs_*` + `v_store_item_targets` 포함) 원격 프로덕션 적용 완료 → 보안 린터 5대 지표 전체 0건 및 평문 `pin_code` 0건 검증 완료
 
 ---
 
