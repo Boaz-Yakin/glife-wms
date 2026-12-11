@@ -15,7 +15,7 @@ export default async function DbControlLayout({
   } catch (err: unknown) {
     if (err instanceof AuthError) {
       if (err.code === 'MFA_AAL2_REQUIRED') {
-        redirect('/settings/security?enforce_mfa=1')
+        redirect('/admin/db-mfa')
       }
       if (err.code === 'UNAUTHENTICATED') {
         redirect('/login')

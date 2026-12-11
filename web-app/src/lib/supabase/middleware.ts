@@ -82,7 +82,8 @@ export async function updateSession(request: NextRequest) {
 
   const url = request.nextUrl.clone()
   const isDbControlApi = pathname.startsWith('/api/admin/db')
-  const isDbControlPage = pathname.startsWith('/admin/db')
+  const isDbControlMfaGate = pathname === '/admin/db-mfa'
+  const isDbControlPage = pathname === '/admin/db' || pathname.startsWith('/admin/db/')
 
   if (!user && !pathname.startsWith('/login')) {
     if (isDbControlApi) {
@@ -110,7 +111,7 @@ export async function updateSession(request: NextRequest) {
     let role = extractAppMetadataRole(user)
     let isActive = true
 
-    if (!role || isDbControlPage || isDbControlApi) {
+    if (!role || isDbControlPage || isDbControlApi || isDbControlMfaGate) {
       const { data: profile } = await supabase
         .from('users')
         .select('role, status')
@@ -153,9 +154,9 @@ export async function updateSession(request: NextRequest) {
       return supabaseResponse
     }
 
-    // Strict Platform Control Plane protection (/admin/db/* and /api/admin/db/*)
-    // Requires SUPER_ADMIN + enrolled & verified AAL2 (even if user never enrolled TOTP)
-    if (isDbControlPage || isDbControlApi) {
+    // Strict Platform Control Plane protection (/admin/db/*, /admin/db-mfa, /api/admin/db/*)
+    // Requires SUPER_ADMIN; /admin/db/* and /api/admin/db/* also require verified AAL2
+    if (isDbControlPage || isDbControlApi || isDbControlMfaGate) {
       if (role !== 'SUPER_ADMIN') {
         if (isDbControlApi) {
           return NextResponse.json({ error: 'Forbidden: SUPER_ADMIN required' }, { status: 403 })
@@ -164,15 +165,16 @@ export async function updateSession(request: NextRequest) {
         return NextResponse.redirect(url)
       }
 
-      if (aalData?.currentLevel !== 'aal2') {
+      if ((isDbControlPage || isDbControlApi) && aalData?.currentLevel !== 'aal2') {
         if (isDbControlApi) {
           return NextResponse.json(
             { error: 'MFA enrollment & AAL2 verification required for DB Control Plane' },
             { status: 403 }
           )
         }
-        url.pathname = '/settings/security'
-        url.searchParams.set('enforce_mfa', '1')
+        url.pathname = '/admin/db-mfa'
+        url.search = ''
+        url.searchParams.set('next', pathname)
         return NextResponse.redirect(url)
       }
     }

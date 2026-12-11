@@ -216,7 +216,12 @@ export function AppSidebar({ tenant, isPlatformSuperAdmin = false, ...props }: A
                       return (
                         <SidebarMenuSubItem key={subItem.title}>
                           <SidebarMenuSubButton 
-                            render={<Link href={subItem.url} />}
+                            render={
+                              <Link
+                                href={subItem.url}
+                                prefetch={!subItem.url.startsWith("/admin/db")}
+                              />
+                            }
                             isActive={isSubActive}
                             className={cn(
                               "text-xs transition-colors rounded-sm hover:bg-sidebar-accent hover:text-white",

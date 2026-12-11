@@ -1,6 +1,8 @@
 "use client"
 
 import * as React from "react"
+import Link from "next/link"
+import { useSearchParams } from "next/navigation"
 import { 
   ShieldCheck, 
   ShieldAlert, 
@@ -11,7 +13,8 @@ import {
   Check, 
   Trash2, 
   Loader2, 
-  Info
+  Info,
+  ArrowRight
 } from "lucide-react"
 import { toast } from "sonner"
 
@@ -38,8 +41,10 @@ interface TotpFactor {
   created_at: string
 }
 
-export default function SecuritySettingsPage() {
+function SecuritySettingsContent() {
   const supabase = createClient()
+  const searchParams = useSearchParams()
+  const enforceMfa = searchParams.get("enforce_mfa") === "1"
 
   const [loading, setLoading] = React.useState(true)
   const [factors, setFactors] = React.useState<TotpFactor[]>([])
@@ -201,6 +206,39 @@ export default function SecuritySettingsPage() {
           Configure two-step verification using Google Authenticator to protect your account.
         </p>
       </div>
+
+      {enforceMfa && !activeFactor && (
+        <div className="rounded-lg border border-amber-500/40 bg-amber-500/10 p-4 text-xs text-amber-900 dark:text-amber-200 flex items-start gap-2.5">
+          <ShieldAlert className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+          <div className="space-y-1">
+            <p className="font-semibold">
+              GLIFE DB Control Plane 접근을 위해 Google Authenticator (2단계 인증 · AAL2) 등록이 필요합니다.
+            </p>
+            <p className="text-muted-foreground">
+              아래에서 QR 코드를 스캔해 6자리 코드를 인증하면 즉시 DB Control Plane 전체 메뉴를 사용하실 수 있습니다.
+            </p>
+          </div>
+        </div>
+      )}
+
+      {enforceMfa && activeFactor && (
+        <div className="rounded-lg border border-emerald-500/40 bg-emerald-500/10 p-4 text-xs text-emerald-900 dark:text-emerald-200 flex items-center justify-between gap-3">
+          <div className="flex items-center gap-2">
+            <ShieldCheck className="w-4 h-4 text-emerald-600 shrink-0" />
+            <span className="font-semibold">Google Authenticator 등록 및 AAL2 인증이 완료되었습니다.</span>
+          </div>
+          <Button
+            type="button"
+            size="sm"
+            nativeButton={false}
+            render={<Link href="/admin/db" />}
+            className="gap-1.5 shrink-0"
+          >
+            DB Control Plane 열기
+            <ArrowRight className="w-3.5 h-3.5" />
+          </Button>
+        </div>
+      )}
 
       {/* Main OTP Status Card */}
       <Card className="border shadow-sm">
@@ -468,5 +506,20 @@ export default function SecuritySettingsPage() {
         </DialogContent>
       </Dialog>
     </div>
+  )
+}
+
+export default function SecuritySettingsPage() {
+  return (
+    <React.Suspense
+      fallback={
+        <div className="py-12 flex justify-center text-muted-foreground text-sm">
+          <Loader2 className="w-5 h-5 animate-spin mr-2" />
+          Loading security settings...
+        </div>
+      }
+    >
+      <SecuritySettingsContent />
+    </React.Suspense>
   )
 }
